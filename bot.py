@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import gc
 import logging
 import os
 import re
@@ -54,6 +56,7 @@ from llm_service import (
     LLMService,
     MediaPart,
     Mode,
+    track_spend,
 )
 from model_registry import DEFAULT_MODELS, ModelRegistry
 from pdf_builder import build_pdf
@@ -135,18 +138,43 @@ def split_text(text: str, limit: int = TELEGRAM_MSG_LIMIT) -> list[str]:
     return chunks
 
 
+try:  # glibc only (Linux / Docker); a no-op elsewhere
+    _LIBC = ctypes.CDLL("libc.so.6") if sys.platform.startswith("linux") else None
+except OSError:
+    _LIBC = None
+
+
+def release_memory() -> None:
+    """Collect garbage and ask glibc to return freed heap pages to the OS (Render has 512 MB)."""
+    gc.collect()
+    if _LIBC is not None:
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _usd(value: float) -> str:
+    return f"${value:.2f}" if value >= 1 else f"${value:.4f}" if value < 0.01 else f"${value:.3f}"
+
+
+def format_request_cost(cost: float) -> str:
+    """What this one request cost on OpenRouter (Gemini API calls are free and not counted)."""
+    if cost <= 0:
+        return "💳 Этот запрос: бесплатно"
+    return f"💳 Этот запрос: {_usd(cost)} (OpenRouter)"
+
+
 def format_limit(info: dict | None) -> str | None:
     """One caption line about the OpenRouter key's weekly budget."""
     if not info:
         return None
     limit, remaining, weekly = info.get("limit"), info.get("limit_remaining"), info.get("usage_weekly")
     if isinstance(limit, (int, float)) and isinstance(remaining, (int, float)):
-        spent = ""
-        if isinstance(weekly, (int, float)):
-            spent = f", потрачено ${weekly:.2f}" if weekly >= 1 else f", потрачено ${weekly:.3f}"
-        return f"💳 Лимит OpenRouter: осталось ${max(remaining, 0):.2f} из ${limit:.2f} на неделю{spent}"
+        spent = f"потрачено {_usd(weekly)}, " if isinstance(weekly, (int, float)) else ""
+        return f"📊 OpenRouter за неделю: {spent}осталось ${max(remaining, 0):.2f} из ${limit:.2f}"
     if isinstance(weekly, (int, float)):
-        return f"💳 OpenRouter за неделю: ${weekly:.2f} (лимит не задан)"
+        return f"📊 OpenRouter за неделю: потрачено {_usd(weekly)} (лимит не задан)"
     return None
 
 
@@ -516,6 +544,15 @@ class TaskProcessor:
         return True
 
     async def _run_job(self, reply_to: Message, bot: Bot, job: Job, alias: str | None, user_id: int) -> None:
+        try:
+            with track_spend() as spend:  # collects the OpenRouter cost of every call made for this job
+                await self._run_job_tracked(reply_to, bot, job, alias, user_id, spend)
+        finally:
+            release_memory()  # photos, crops and PDFs of this job are gone: give the RAM back
+
+    async def _run_job_tracked(
+        self, reply_to: Message, bot: Bot, job: Job, alias: str | None, user_id: int, spend: list[float],
+    ) -> None:
         is_owner = self.is_owner(user_id)
         kinds = {r.kind for r in job.media_refs}
         planned = self.llm.choose(job.mode, alias, kinds, is_owner).spec
@@ -566,6 +603,7 @@ class TaskProcessor:
             extra = []
             if figs and pdf_result.ok:
                 extra.append(f"🖼 Рисунков из фото: {len(figs)}")
+            extra.append(format_request_cost(sum(spend)))
             limit_line = format_limit(await self.llm.openrouter_limit())
             if limit_line:
                 extra.append(limit_line)
@@ -600,10 +638,8 @@ class TaskProcessor:
     @staticmethod
     def _caption(label: str, result: LLMResult, elapsed: float) -> str:
         caption = f"✅ {label} · {result.model} · {elapsed:.0f} с"
-        if result.cost:
-            caption += f" · ${result.cost:.4f}"
-        elif result.provider == "Gemini API":
-            caption += " · Gemini API"
+        if result.provider == "Gemini API":
+            caption += " · через Gemini API (бесплатно)"
         if result.note:
             caption += f"\n{result.note}"
         return caption[:1024]

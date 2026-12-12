@@ -16,8 +16,11 @@ import base64
 import logging
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
+from typing import Iterator
 
 import aiohttp
 from google import genai
@@ -48,7 +51,7 @@ COOLDOWN_NOT_FOUND_S = 6 * 3600  # 404 model does not exist
 
 REQUEST_TIMEOUT_S = 240
 MIN_ATTEMPT_S = 20
-DETECT_TIMEOUT_S = 60
+DETECT_TIMEOUT_S = 45
 
 ROUTE_NATIVE = "Gemini API"
 ROUTE_OPENROUTER = "OpenRouter"
@@ -84,6 +87,31 @@ class ModelChoice:
 
 class LLMError(Exception):
     """Raised when no model could produce an answer. Message is user-facing."""
+
+
+# Per-job spend: every OpenRouter call records its reported cost here, so the bot can
+# show what one request really cost (answer + figure detection + LaTeX fixes).
+_job_spend: ContextVar[list[float] | None] = ContextVar("job_spend", default=None)
+
+
+@contextmanager
+def track_spend() -> Iterator[list[float]]:
+    bucket: list[float] = []
+    token = _job_spend.set(bucket)
+    try:
+        yield bucket
+    finally:
+        _job_spend.reset(token)
+
+
+def _record_cost(usage: object | None) -> float | None:
+    cost = getattr(usage, "cost", None) if usage is not None else None
+    if not isinstance(cost, (int, float)):
+        return None
+    bucket = _job_spend.get()
+    if bucket is not None:
+        bucket.append(float(cost))
+    return float(cost)
 
 
 # --------------------------------------------------------------------------- #
@@ -413,16 +441,32 @@ class LLMService:
             contents.append(types.Part.from_text(text=f"Изображение {i}:"))
             contents.append(types.Part.from_bytes(data=m.data, mime_type=m.mime_type))
         contents.append(types.Part.from_text(text=figures.DETECT_PROMPT))
+        # Finding boxes needs no deep reasoning: minimal thinking keeps detection fast.
+        if "gemini-2" in spec.gemini_id:
+            thinking = types.ThinkingConfig(thinking_budget=128 if "pro" in spec.gemini_id else 0)
+        else:
+            thinking = types.ThinkingConfig(thinking_level="MINIMAL")
         config = types.GenerateContentConfig(
             temperature=0.0,
             response_mime_type="application/json",
-            thinking_config=self._thinking_config(Mode.NOTE, spec.gemini_id),
+            thinking_config=thinking,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
-        response = await asyncio.wait_for(
-            self._gemini.aio.models.generate_content(model=spec.gemini_id, contents=contents, config=config),
-            timeout=DETECT_TIMEOUT_S,
-        )
+        try:
+            response = await asyncio.wait_for(
+                self._gemini.aio.models.generate_content(model=spec.gemini_id, contents=contents, config=config),
+                timeout=DETECT_TIMEOUT_S,
+            )
+        except genai_errors.ClientError as exc:
+            if exc.code != 400:
+                raise
+            # Model rejected minimal thinking: retry once with its regular low setting.
+            logger.info("Detection: %s rejected minimal thinking, retrying with LOW", spec.gemini_id)
+            config.thinking_config = self._thinking_config(Mode.NOTE, spec.gemini_id)
+            response = await asyncio.wait_for(
+                self._gemini.aio.models.generate_content(model=spec.gemini_id, contents=contents, config=config),
+                timeout=DETECT_TIMEOUT_S,
+            )
         return response.text or ""
 
     async def _openrouter_detect(self, images: list[MediaPart], spec: ModelSpec) -> str:
@@ -436,10 +480,11 @@ class LLMService:
         response = await asyncio.wait_for(
             self._openrouter.chat.completions.create(
                 model=spec.model_id, messages=[{"role": "user", "content": content}],
-                temperature=0.0, max_tokens=4000, extra_body={"reasoning": {"effort": "low"}},
+                temperature=0.0, max_tokens=4000, extra_body={"reasoning": {"effort": "minimal"}},
             ),
             timeout=DETECT_TIMEOUT_S,
         )
+        _record_cost(response.usage)
         if not response.choices:
             return ""
         return response.choices[0].message.content or ""
@@ -549,13 +594,10 @@ class LLMService:
         text = _strip_reasoning(response.choices[0].message.content or "")
         if not text:
             raise RuntimeError("OpenRouter returned an empty answer")
-        cost = getattr(response.usage, "cost", None) if response.usage else None
+        cost = _record_cost(response.usage)
         logger.info("OpenRouter ok: model=%s mode=%s cost=%s usage=%s", response.model or spec.model_id,
                     mode.value, cost, response.usage)
-        return LLMResult(
-            text=text, provider=ROUTE_OPENROUTER, model=spec.title, alias=spec.alias,
-            cost=float(cost) if isinstance(cost, (int, float)) else None,
-        )
+        return LLMResult(text=text, provider=ROUTE_OPENROUTER, model=spec.title, alias=spec.alias, cost=cost)
 
 
 # --------------------------------------------------------------------------- #

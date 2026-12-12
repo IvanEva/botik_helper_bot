@@ -1,4 +1,6 @@
 # Lightweight image for Render.com free tier (512 MB RAM).
+# MALLOC_ARENA_MAX=2: glibc otherwise keeps a memory arena per worker thread
+# (pdflatex/Pillow run in threads), which inflates RSS and can hit the 512 MB limit.
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -6,7 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     DEBIAN_FRONTEND=noninteractive \
-    PORT=10000
+    PORT=10000 \
+    MALLOC_ARENA_MAX=2
 
 # Minimal TeX Live: no texlive-full, no docs, no recommends.
 # cm-super-minimal provides Type1 Cyrillic (T2A) fonts, so pdflatex does not

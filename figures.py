@@ -28,6 +28,7 @@ MIN_SIDE_PX = 60             # skip tiny crops
 MIN_AREA_FRACTION = 0.015    # skip boxes smaller than 1.5% of the photo
 MAX_AREA_FRACTION = 0.92     # a "figure" covering the whole photo is not a figure
 MAX_OUTPUT_SIDE = 1400       # downscale large crops to keep the PDF small
+DECODE_MAX_SIDE = 1280       # photos are decoded no larger than needed (saves RAM)
 
 DETECT_PROMPT = (
     "На изображениях — страницы конспекта, доски или учебника по математике. Найди на них все "
@@ -83,36 +84,61 @@ def parse_boxes(text: str) -> list[dict]:
 
 
 def crop_figures(images: list[bytes], boxes: list[dict]) -> list[Figure]:
-    """Cut the boxes out of the photos. ``images`` are in the order they were sent."""
+    """Cut the boxes out of the photos. ``images`` are in the order they were sent.
+
+    Memory matters on a 512 MB instance: photos are decoded one at a time, at reduced
+    JPEG scale (``draft``), and closed before the next one is opened.
+    """
+    by_image: dict[int, list[dict]] = {}
+    for box in boxes:
+        by_image.setdefault(box["image"], []).append(box)
+
     figures: list[Figure] = []
-    ordered = sorted(boxes, key=lambda b: (b["image"], b["box_2d"][0], b["box_2d"][1]))
-    opened: dict[int, Image.Image] = {}
-    try:
-        for box in ordered:
-            if len(figures) >= MAX_FIGURES:
-                break
-            idx = box["image"]
-            if not 1 <= idx <= len(images):
-                continue
-            if idx not in opened:
-                try:
-                    img = Image.open(io.BytesIO(images[idx - 1]))
-                    opened[idx] = ImageOps.exif_transpose(img).convert("RGB")
-                except Exception as exc:  # noqa: BLE001 — not an image (PDF/audio) or corrupt
-                    logger.info("Skipping figure source %d: %s", idx, exc)
+    for idx in sorted(by_image):
+        if len(figures) >= MAX_FIGURES:
+            break
+        if not 1 <= idx <= len(images):
+            continue
+        try:
+            img = _open_reduced(images[idx - 1])
+        except Exception as exc:  # noqa: BLE001 — not an image (PDF/audio) or corrupt
+            logger.info("Skipping figure source %d: %s", idx, exc)
+            continue
+        try:
+            for box in sorted(by_image[idx], key=lambda b: (b["box_2d"][0], b["box_2d"][1])):
+                if len(figures) >= MAX_FIGURES:
+                    break
+                crop = _crop(img, box["box_2d"])
+                if crop is None:
                     continue
-            img = opened[idx]
-            crop = _crop(img, box["box_2d"])
-            if crop is None:
-                continue
-            buf = io.BytesIO()
-            crop.save(buf, format="JPEG", quality=85, optimize=True)
-            figures.append(Figure(name=f"fig{len(figures) + 1}", image_index=idx,
-                                  label=box["label"], data=buf.getvalue()))
-    finally:
-        for img in opened.values():
+                buf = io.BytesIO()
+                crop.save(buf, format="JPEG", quality=85, optimize=True)
+                crop.close()
+                figures.append(Figure(name=f"fig{len(figures) + 1}", image_index=idx,
+                                      label=box["label"], data=buf.getvalue()))
+        finally:
             img.close()
     return figures
+
+
+def _open_reduced(data: bytes) -> Image.Image:
+    """Decode a photo at reduced scale when possible (JPEG draft mode), oriented and in RGB."""
+    img = Image.open(io.BytesIO(data))
+    width, height = img.size
+    if img.format == "JPEG" and max(width, height) > DECODE_MAX_SIDE:
+        ratio = DECODE_MAX_SIDE / max(width, height)
+        # draft() picks the largest 1/2, 1/4, 1/8 scale that still covers the requested size
+        img.draft("RGB", (max(1, int(width * ratio)), max(1, int(height * ratio))))
+    img.load()
+    oriented = ImageOps.exif_transpose(img)
+    if oriented is not img:
+        img.close()
+        img = oriented
+    if img.mode != "RGB":
+        converted = img.convert("RGB")
+        img.close()
+        img = converted
+    return img
 
 
 def _crop(img: Image.Image, box: list[float]) -> Image.Image | None:
