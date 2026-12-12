@@ -1,8 +1,10 @@
 """Telegram bot entry point: aiogram polling + aiohttp healthcheck server.
 
-Commands: /start, /help, /solve, /note, /or.
+Commands: /start, /help, /solve, /note, /or, /models, /id.
+Any request can pick a model with a leading flag: ``/solve @deepseek ...``.
 Private chats: any text / photo / voice / audio is processed automatically.
 Groups: only explicit commands (also as photo/audio caption or as a reply).
+Under every PDF there are buttons to re-run the same request with another model.
 """
 
 from __future__ import annotations
@@ -12,33 +14,45 @@ import contextlib
 import logging
 import os
 import re
+import secrets
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from html import escape
 from io import BytesIO
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from aiogram.utils.chat_action import ChatActionSender
 from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
 
 from access import AccessControl, AccessMiddleware, handle_bot_added, parse_ids
 from llm_service import (
-    DEFAULT_GEMINI_FALLBACK_MODELS,
-    DEFAULT_GEMINI_MODEL,
-    DEFAULT_GEMINI_TIME_BUDGET_S,
+    DEFAULT_FALLBACK_MODELS,
+    DEFAULT_FIX_MODEL,
+    DEFAULT_NOTE_MODEL,
     DEFAULT_OPENROUTER_MAX_TOKENS,
-    DEFAULT_OPENROUTER_MODELS,
+    DEFAULT_OWNER_ONLY_MODELS,
+    DEFAULT_SOLVE_MODEL,
+    DEFAULT_TIME_BUDGET_S,
     LLMError,
     LLMResult,
     LLMService,
     MediaPart,
     Mode,
 )
+from model_registry import DEFAULT_MODELS, ModelRegistry
 from pdf_builder import build_pdf
 
 logger = logging.getLogger("bot")
@@ -47,18 +61,26 @@ TELEGRAM_MSG_LIMIT = 4000
 MAX_FILE_BYTES = 20 * 1024 * 1024  # Bot API getFile limit
 RATE_LIMIT_SECONDS = 15
 MAX_CONCURRENT_JOBS = 2
+JOB_TTL_S = 3600          # how long "re-solve" buttons keep working
+MAX_STORED_JOBS = 300
 SUPPORTED_DOC_MIME_PREFIXES = ("image/", "audio/")
 SUPPORTED_DOC_MIME_EXACT = ("application/pdf",)
+DEPRECATED_ENV = ("PRIMARY_GEMINI_MODEL", "GEMINI_FALLBACK_MODELS", "GEMINI_TIME_BUDGET_S", "OPENROUTER_FALLBACK_MODELS")
 
 HELP_TEXT = (
     "<b>Бот по высшей математике</b> 📐\n\n"
     "Решаю задачи и делаю конспекты, отвечаю готовым PDF (LaTeX).\n\n"
     "<b>Команды</b>\n"
-    "/solve &lt;задача&gt; — подробное решение (глубокое рассуждение)\n"
+    "/solve &lt;задача&gt; — подробное решение\n"
     "/note &lt;тема&gt; — структурированный конспект\n"
-    "/or &lt;запрос&gt; — принудительно через OpenRouter (только текст)\n"
+    "/models — список моделей и цены\n"
+    "/or &lt;запрос&gt; — только через OpenRouter, минуя Gemini API\n"
     "/id — показать ваш ID и ID группы\n"
     "/help — эта справка\n\n"
+    "<b>Выбор модели</b>\n"
+    "Добавьте <code>@модель</code> сразу после команды:\n"
+    "<code>/solve @deepseek найти предел …</code>\n"
+    "Под каждым PDF есть кнопки 🔁 — перерешать той же задачей другой моделью.\n\n"
     "<b>Вложения</b>\n"
     "• Фото/скрин задачи → решение\n"
     "• Голосовое или аудио лекции → конспект\n"
@@ -103,6 +125,13 @@ def split_text(text: str, limit: int = TELEGRAM_MSG_LIMIT) -> list[str]:
     return chunks
 
 
+def _env_list(name: str, default: list[str]) -> list[str]:
+    raw = os.getenv(name)
+    if raw is None:
+        return list(default)
+    return [x.strip().lower().lstrip("@") for x in raw.split(",") if x.strip()]
+
+
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
@@ -113,11 +142,14 @@ class Settings:
     telegram_token: str
     gemini_api_key: str | None
     openrouter_api_key: str | None
-    gemini_model: str
-    openrouter_models: list[str]
+    models: str
+    solve_model: str
+    note_model: str
+    fix_model: str
+    fallback_models: list[str]
+    owner_only_models: list[str]
+    time_budget_s: float
     openrouter_max_tokens: int
-    gemini_fallback_models: list[str]
-    gemini_time_budget_s: float
     port: int
     self_ping_url: str | None
     self_ping_interval: float
@@ -130,19 +162,18 @@ class Settings:
         token = os.getenv("TELEGRAM_TOKEN", "").strip()
         if not token:
             raise RuntimeError("TELEGRAM_TOKEN is not set")
-        models_raw = os.getenv("OPENROUTER_FALLBACK_MODELS", "").strip()
-        models = [m.strip() for m in models_raw.split(",") if m.strip()] or list(DEFAULT_OPENROUTER_MODELS)
         return cls(
             telegram_token=token,
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip() or None,
             openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip() or None,
-            gemini_model=os.getenv("PRIMARY_GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL,
-            openrouter_models=models,
+            models=os.getenv("MODELS", "").strip() or DEFAULT_MODELS,
+            solve_model=(os.getenv("SOLVE_MODEL") or DEFAULT_SOLVE_MODEL).strip().lower().lstrip("@"),
+            note_model=(os.getenv("NOTE_MODEL") or DEFAULT_NOTE_MODEL).strip().lower().lstrip("@"),
+            fix_model=(os.getenv("FIX_MODEL") or DEFAULT_FIX_MODEL).strip().lower().lstrip("@"),
+            fallback_models=_env_list("FALLBACK_MODELS", DEFAULT_FALLBACK_MODELS),
+            owner_only_models=_env_list("OWNER_ONLY_MODELS", DEFAULT_OWNER_ONLY_MODELS),
+            time_budget_s=float(os.getenv("LLM_TIME_BUDGET_S", str(DEFAULT_TIME_BUDGET_S))),
             openrouter_max_tokens=int(os.getenv("OPENROUTER_MAX_TOKENS", str(DEFAULT_OPENROUTER_MAX_TOKENS))),
-            gemini_fallback_models=[
-                m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()
-            ] or list(DEFAULT_GEMINI_FALLBACK_MODELS),
-            gemini_time_budget_s=float(os.getenv("GEMINI_TIME_BUDGET_S", str(DEFAULT_GEMINI_TIME_BUDGET_S))),
             port=int(os.getenv("PORT", "10000")),
             # Render sets RENDER_EXTERNAL_URL automatically for web services.
             self_ping_url=(os.getenv("SELF_PING_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip() or None,
@@ -153,7 +184,7 @@ class Settings:
 
 
 # --------------------------------------------------------------------------- #
-# Rate limiting & media
+# Rate limiting, media, stored jobs
 # --------------------------------------------------------------------------- #
 
 
@@ -203,16 +234,58 @@ def extract_media(message: Message | None) -> MediaRef | None:
     return None
 
 
+@dataclass(slots=True)
+class Job:
+    """Everything needed to run a request again with another model."""
+    mode: Mode
+    text: str
+    media_ref: MediaRef | None
+    force_openrouter: bool
+    created: float = field(default_factory=time.monotonic)
+
+
+class JobStore:
+    """In-memory store for re-solve buttons (lost on restart, expires after JOB_TTL_S)."""
+
+    def __init__(self) -> None:
+        self._jobs: OrderedDict[str, Job] = OrderedDict()
+
+    def put(self, job: Job) -> str:
+        self._prune()
+        job_id = secrets.token_hex(4)
+        self._jobs[job_id] = job
+        while len(self._jobs) > MAX_STORED_JOBS:
+            self._jobs.popitem(last=False)
+        return job_id
+
+    def get(self, job_id: str) -> Job | None:
+        self._prune()
+        return self._jobs.get(job_id)
+
+    def _prune(self) -> None:
+        now = time.monotonic()
+        while self._jobs:
+            oldest_id, oldest = next(iter(self._jobs.items()))
+            if now - oldest.created < JOB_TTL_S:
+                break
+            self._jobs.pop(oldest_id)
+
+
 # --------------------------------------------------------------------------- #
 # Core processing
 # --------------------------------------------------------------------------- #
 
 
 class TaskProcessor:
-    def __init__(self, llm: LLMService) -> None:
+    def __init__(self, llm: LLMService, access: AccessControl) -> None:
         self.llm = llm
+        self.access = access
         self.semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
         self.rate_limiter = RateLimiter()
+        self.jobs = JobStore()
+
+    def is_owner(self, user_id: int | None) -> bool:
+        return not self.access.allowed_users or self.access.is_owner(user_id)
 
     async def handle(
         self,
@@ -222,31 +295,27 @@ class TaskProcessor:
         mode: Mode | None = None,
         force_openrouter: bool = False,
     ) -> None:
+        alias, text, unknown = self.llm.registry.split_flag(text)
+        if unknown:
+            await message.reply(
+                f"Неизвестная модель @{unknown}. Доступны: "
+                + ", ".join(f"@{a}" for a in self.llm.registry.aliases) + "\nПодробнее — /models"
+            )
+            return
+
         # Media: from the message itself, else from the replied-to message.
         reply = message.reply_to_message
         media_ref = extract_media(message) or extract_media(reply)
-        text = (text or "").strip()
         if not text and reply is not None and not extract_media(message):
             text = (reply.text or reply.caption or "").strip()
 
         if not text and media_ref is None:
             await message.reply(
                 "Пришлите задачу текстом, фото или голосовым. Например:\n"
-                "/solve найти предел lim (sin x)/x при x→0"
+                "/solve найти предел lim (sin x)/x при x→0\n"
+                "/solve @deepseek найти предел …"
             )
             return
-
-        if force_openrouter and media_ref is not None:
-            images_ok = media_ref.kind == "image" and bool(self.llm.openrouter_vision_models)
-            if not images_ok:
-                if not text:
-                    await message.reply(
-                        "/or принимает текст и фото (если модель OpenRouter понимает изображения). "
-                        "Для аудио и PDF используйте /solve или /note."
-                    )
-                    return
-                media_ref = None  # ignore unsupported attachment, use text only
-
         if media_ref is not None and media_ref.size and media_ref.size > MAX_FILE_BYTES:
             await message.reply("Файл больше 20 МБ — Telegram не даёт ботам скачивать такие файлы.")
             return
@@ -259,79 +328,128 @@ class TaskProcessor:
             )
 
         user_id = message.from_user.id if message.from_user else message.chat.id
+        if not await self._admit(message, user_id):
+            return
+        job = Job(mode=mode, text=text, media_ref=media_ref, force_openrouter=force_openrouter)
+        async with self.semaphore:
+            await self._run_job(message, bot, job, alias, user_id)
+
+    async def rerun(self, callback: CallbackQuery, bot: Bot, job: Job, alias: str) -> None:
+        target = callback.message
+        user_id = callback.from_user.id
+        wait = self.rate_limiter.check(user_id)
+        if wait > 0:
+            await callback.answer(f"⏱ Подождите {int(wait) + 1} сек.", show_alert=True)
+            return
+        spec = self.llm.registry.get(alias)
+        await callback.answer(f"🔁 Решаю моделью {spec.title if spec else alias}…")
+        if self.semaphore.locked():
+            await target.reply("⏳ Все слоты заняты, запрос в очереди…")
+        async with self.semaphore:
+            await self._run_job(target, bot, job, alias, user_id)
+
+    async def _admit(self, message: Message, user_id: int) -> bool:
         wait = self.rate_limiter.check(user_id)
         if wait > 0:
             await message.reply(f"⏱ Не так быстро: следующий запрос через {int(wait) + 1} сек.")
-            return
-
+            return False
         if self.semaphore.locked():
             await message.reply("⏳ Все слоты заняты, ваш запрос в очереди…")
+        return True
 
-        async with self.semaphore:
-            await self._run_job(message, bot, text, mode, media_ref, force_openrouter)
-
-    async def _run_job(
-        self,
-        message: Message,
-        bot: Bot,
-        text: str,
-        mode: Mode,
-        media_ref: MediaRef | None,
-        force_openrouter: bool,
-    ) -> None:
-        status_text = "🧠 Решаю задачу…" if mode is Mode.SOLVE else "📝 Составляю конспект…"
-        status = await message.reply(status_text)
+    async def _run_job(self, reply_to: Message, bot: Bot, job: Job, alias: str | None, user_id: int) -> None:
+        is_owner = self.is_owner(user_id)
+        kinds = {job.media_ref.kind} if job.media_ref else set()
+        planned = self.llm.choose(job.mode, alias, kinds, is_owner).spec
+        action = "🧠 Решаю задачу" if job.mode is Mode.SOLVE else "📝 Составляю конспект"
+        status_text = f"{action} · {planned.title}…"
+        status = await reply_to.reply(status_text)
         started = time.monotonic()
         try:
-            thread_id = message.message_thread_id if message.is_topic_message else None
+            thread_id = reply_to.message_thread_id if reply_to.is_topic_message else None
             async with ChatActionSender.upload_document(
-                bot=bot, chat_id=message.chat.id, message_thread_id=thread_id,
+                bot=bot, chat_id=reply_to.chat.id, message_thread_id=thread_id,
             ):
                 media: list[MediaPart] = []
-                if media_ref is not None:
-                    buffer = await bot.download(media_ref.file_id, destination=BytesIO())
-                    media.append(MediaPart(data=buffer.getvalue(), mime_type=media_ref.mime_type))
+                if job.media_ref is not None:
+                    buffer = await bot.download(job.media_ref.file_id, destination=BytesIO())
+                    media.append(MediaPart(data=buffer.getvalue(), mime_type=job.media_ref.mime_type))
                     buffer.close()
 
-                result = await self.llm.generate(mode, text, media, force_openrouter=force_openrouter)
+                result = await self.llm.generate(
+                    job.mode, job.text, media, model=alias, is_owner=is_owner,
+                    force_openrouter=job.force_openrouter,
+                )
                 await _safe_edit(status, f"{status_text}\n🛠 Собираю PDF…")
 
                 async def fixer(body: str, log: str) -> str:
                     await _safe_edit(status, f"{status_text}\n🔧 Исправляю LaTeX…")
-                    return await self.llm.fix_latex(body, log, prefer_openrouter=result.provider == "OpenRouter")
+                    return await self.llm.fix_latex(body, log)
 
                 pdf_result = await build_pdf(result.text, fixer=fixer)
 
             elapsed = time.monotonic() - started
+            keyboard = self._rerun_keyboard(self.jobs.put(job), exclude=result.alias)
             if pdf_result.ok:
-                await self._send_pdf(message, mode, result, pdf_result.pdf, elapsed)
+                await self._send_pdf(reply_to, job.mode, result, pdf_result.pdf, elapsed, keyboard)
             else:
-                await self._send_text_fallback(message, pdf_result.latex)
+                await self._send_text_fallback(reply_to, result, pdf_result.latex, keyboard)
         except LLMError as exc:
-            await message.reply(f"⚠️ {exc}")
+            await reply_to.reply(f"⚠️ {exc}")
         except Exception:  # noqa: BLE001 — never let one job crash the bot
-            logger.exception("Job failed for chat %s", message.chat.id)
-            await message.reply("⚠️ Внутренняя ошибка при обработке запроса. Попробуйте ещё раз.")
+            logger.exception("Job failed for chat %s", reply_to.chat.id)
+            await reply_to.reply("⚠️ Внутренняя ошибка при обработке запроса. Попробуйте ещё раз.")
         finally:
             try:
                 await status.delete()
             except TelegramBadRequest:
                 pass
 
-    @staticmethod
-    async def _send_pdf(message: Message, mode: Mode, result: LLMResult, pdf: bytes, elapsed: float) -> None:
-        prefix = "Solution" if mode is Mode.SOLVE else "Conspect"
-        filename = f"{prefix}_{message.message_id}.pdf"
-        label = "Решение" if mode is Mode.SOLVE else "Конспект"
-        caption = f"✅ {label} готово · {result.provider} ({result.model}) · {elapsed:.0f} с"
-        await message.reply_document(BufferedInputFile(pdf, filename=filename), caption=caption[:1024])
-        logger.info("Sent %s (%d bytes) to chat %s", filename, len(pdf), message.chat.id)
+    def _rerun_keyboard(self, job_id: str, exclude: str) -> InlineKeyboardMarkup | None:
+        buttons = [
+            InlineKeyboardButton(text=f"🔁 {spec.alias}", callback_data=f"rs:{job_id}:{spec.alias}")
+            for spec in self.llm.registry.all()
+            if spec.alias != exclude and spec.usable
+        ]
+        if not buttons:
+            return None
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        return InlineKeyboardMarkup(inline_keyboard=rows)
 
     @staticmethod
-    async def _send_text_fallback(message: Message, latex: str) -> None:
-        await message.reply("⚠️ Не удалось скомпилировать PDF. Отправляю решение текстом (LaTeX):")
-        for chunk in split_text(latex):
-            await message.reply(chunk)
+    def _caption(label: str, result: LLMResult, elapsed: float) -> str:
+        caption = f"✅ {label} · {result.model} · {elapsed:.0f} с"
+        if result.cost:
+            caption += f" · ${result.cost:.4f}"
+        elif result.provider == "Gemini API":
+            caption += " · Gemini API"
+        if result.note:
+            caption += f"\n{result.note}"
+        return caption[:1024]
+
+    async def _send_pdf(
+        self, message: Message, mode: Mode, result: LLMResult, pdf: bytes, elapsed: float,
+        keyboard: InlineKeyboardMarkup | None,
+    ) -> None:
+        prefix = "Solution" if mode is Mode.SOLVE else "Conspect"
+        filename = f"{prefix}_{message.message_id}_{result.alias}.pdf"
+        label = "Решение готово" if mode is Mode.SOLVE else "Конспект готов"
+        await message.reply_document(
+            BufferedInputFile(pdf, filename=filename),
+            caption=self._caption(label, result, elapsed),
+            reply_markup=keyboard,
+        )
+        logger.info("Sent %s (%d bytes) to chat %s", filename, len(pdf), message.chat.id)
+
+    async def _send_text_fallback(
+        self, message: Message, result: LLMResult, latex: str, keyboard: InlineKeyboardMarkup | None,
+    ) -> None:
+        await message.reply(
+            f"⚠️ Не удалось скомпилировать PDF ({result.model}). Отправляю решение текстом (LaTeX):"
+        )
+        chunks = split_text(latex)
+        for i, chunk in enumerate(chunks):
+            await message.reply(chunk, reply_markup=keyboard if i == len(chunks) - 1 else None)
 
 
 async def _safe_edit(message: Message, text: str) -> None:
@@ -363,6 +481,26 @@ async def cmd_id(message: Message) -> None:
     await message.reply(text, parse_mode=ParseMode.HTML)
 
 
+@router.message(Command("models"))
+async def cmd_models(message: Message, processor: TaskProcessor) -> None:
+    llm = processor.llm
+    defaults = {Mode.SOLVE: "/solve", Mode.NOTE: "/note"}
+    lines = ["<b>Модели</b> — выбор: <code>/solve @имя …</code>\n"]
+    for spec in llm.registry.all():
+        tags = [cmd for mode, cmd in defaults.items() if llm.defaults[mode] == spec.alias]
+        inputs = ", ".join({"image": "фото", "audio": "аудио", "pdf": "PDF"}[k] for k in sorted(spec.inputs))
+        line = f"• <code>@{spec.alias}</code> — {escape(spec.title)}"
+        if tags:
+            line += f" ⭐ по умолчанию для {', '.join(tags)}"
+        if spec.alias in llm.owner_only:
+            line += " 🔒 только владелец"
+        if not spec.usable:
+            line += " ❌ недоступна"
+        line += f"\n   {escape(spec.price_label())}; вложения: {inputs or 'только текст'}"
+        lines.append(line)
+    await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
 router.my_chat_member.register(handle_bot_added)
 
 
@@ -379,6 +517,28 @@ async def cmd_note(message: Message, command: CommandObject, bot: Bot, processor
 @router.message(Command("or"))
 async def cmd_or(message: Message, command: CommandObject, bot: Bot, processor: TaskProcessor) -> None:
     await processor.handle(message, bot, command.args, force_openrouter=True)
+
+
+@router.callback_query(F.data.startswith("rs:"))
+async def on_rerun(callback: CallbackQuery, bot: Bot, processor: TaskProcessor, access: AccessControl) -> None:
+    if not isinstance(callback.message, Message):
+        await callback.answer("Сообщение слишком старое — отправьте запрос заново.", show_alert=True)
+        return
+    chat = callback.message.chat
+    allowed = (
+        await access.is_user_allowed(bot, callback.from_user.id)
+        if chat.type == ChatType.PRIVATE else access.is_chat_allowed(chat.id)
+    )
+    if not allowed:
+        await callback.answer("⛔ Нет доступа.", show_alert=True)
+        return
+    _, job_id, alias = (callback.data or "").split(":", 2)
+    job = processor.jobs.get(job_id)
+    if job is None:
+        await callback.answer("Кнопка устарела (бот перезапускался или прошёл час) — отправьте запрос заново.",
+                              show_alert=True)
+        return
+    await processor.rerun(callback, bot, job, alias)
 
 
 # Private chats only: free-form input without commands.
@@ -466,20 +626,22 @@ async def main() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     settings = Settings.from_env()
+    stale = [name for name in DEPRECATED_ENV if os.getenv(name)]
+    if stale:
+        logger.warning("Ignoring old variables (replaced by MODELS/SOLVE_MODEL/NOTE_MODEL/FALLBACK_MODELS): %s", stale)
+
     llm = LLMService(
         gemini_api_key=settings.gemini_api_key,
         openrouter_api_key=settings.openrouter_api_key,
-        gemini_model=settings.gemini_model,
-        openrouter_models=settings.openrouter_models,
+        registry=ModelRegistry(settings.models),
+        defaults={Mode.SOLVE: settings.solve_model, Mode.NOTE: settings.note_model, Mode.FIX: settings.fix_model},
+        fallback_models=settings.fallback_models,
+        owner_only_models=settings.owner_only_models,
         openrouter_max_tokens=settings.openrouter_max_tokens,
-        gemini_fallback_models=settings.gemini_fallback_models,
-        gemini_time_budget_s=settings.gemini_time_budget_s,
+        time_budget_s=settings.time_budget_s,
     )
-    logger.info(
-        "Providers: Gemini=%s (%s), OpenRouter=%s %s",
-        bool(settings.gemini_api_key), settings.gemini_model,
-        bool(settings.openrouter_api_key), llm.openrouter_models,
-    )
+    logger.info("Providers: Gemini API=%s, OpenRouter=%s",
+                bool(settings.gemini_api_key), bool(settings.openrouter_api_key))
 
     access = AccessControl(settings.allowed_user_ids, settings.allowed_chat_ids)
     if access.enabled:
@@ -491,7 +653,7 @@ async def main() -> None:
         logger.warning("Access is OPEN to everyone: set ALLOWED_USER_IDS / ALLOWED_CHAT_IDS to restrict")
 
     bot = Bot(token=settings.telegram_token)
-    dp = Dispatcher(processor=TaskProcessor(llm), access=access)
+    dp = Dispatcher(processor=TaskProcessor(llm, access), access=access)
     dp.message.outer_middleware(AccessMiddleware(access))
     dp.include_router(router)
 
@@ -499,8 +661,7 @@ async def main() -> None:
     runner = await start_health_server(settings.port)
     ping_task = start_self_ping(settings)
     try:
-        await llm.validate_gemini_models()
-        await llm.validate_openrouter_models()
+        await llm.prepare()
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
