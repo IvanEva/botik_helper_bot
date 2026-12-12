@@ -16,11 +16,21 @@ from dataclasses import dataclass, field
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODELS = (
-    "hydrogen=google/gemini-4-hydrogen,"
+    "minimax=minimax/minimax-m4,"
     "flash=google/gemini-3.8-flash,"
     "deepseek=deepseek/deepseek-v4.1-flash-1017,"
     "qwen=qwen/qwen4-35b-a3b"
 )
+
+# What each known model is best for and a rough 1–5 "smartness" score, shown by /models.
+# Models missing here are listed without a description.
+MODEL_PROFILES: dict[str, tuple[str, int]] = {
+    "minimax/minimax-m4": ("Сложные задачи, доказательства, многошаговые выкладки; понимает фото", 5),
+    "google/gemini-3.8-flash": ("Фото и рукописи, альбомы конспектов, голосовые и PDF", 4),
+    "deepseek/deepseek-v4.1-flash-1017": ("Конспекты и объяснение теории, типовые задачи — быстро", 3),
+    "qwen/qwen4-35b-a3b": ("Простые и типовые задачи, быстрые ответы", 2),
+    "deepseek/deepseek-v4-pro-0813": ("Сложные задачи и доказательства (только текст)", 5),
+}
 # Last-resort free router, used internally when every configured model failed.
 FREE_FALLBACK_ID = "openrouter/free"
 
@@ -52,13 +62,15 @@ class ModelSpec:
     def usable(self) -> bool:
         return self.on_openrouter or self.native
 
-    def price_label(self) -> str:
-        parts = []
-        if self.native:
-            parts.append("Gemini API: бесплатно/кредиты")
-        if self.on_openrouter and self.price_in is not None and self.price_out is not None:
-            parts.append(f"OpenRouter: ${self.price_in:.3g} / ${self.price_out:.3g} за 1M")
-        return "; ".join(parts) or "цена неизвестна"
+    @property
+    def purpose(self) -> str | None:
+        profile = MODEL_PROFILES.get(self.model_id)
+        return profile[0] if profile else None
+
+    @property
+    def smartness(self) -> int | None:
+        profile = MODEL_PROFILES.get(self.model_id)
+        return profile[1] if profile else None
 
 
 def _guess_inputs(model_id: str) -> set[str]:

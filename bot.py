@@ -21,6 +21,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from html import escape
 from io import BytesIO
+from typing import Awaitable, Callable
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatType, ParseMode
@@ -38,6 +39,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
 
 from access import AccessControl, AccessMiddleware, handle_bot_added, parse_ids
+from figures import Figure, crop_figures, figures_prompt
 from llm_service import (
     DEFAULT_FALLBACK_MODELS,
     DEFAULT_FIX_MODEL,
@@ -46,6 +48,7 @@ from llm_service import (
     DEFAULT_OWNER_ONLY_MODELS,
     DEFAULT_SOLVE_MODEL,
     DEFAULT_TIME_BUDGET_S,
+    DEFAULT_USER_PROMPT,
     LLMError,
     LLMResult,
     LLMService,
@@ -63,6 +66,13 @@ RATE_LIMIT_SECONDS = 15
 MAX_CONCURRENT_JOBS = 2
 JOB_TTL_S = 3600          # how long "re-solve" buttons keep working
 MAX_STORED_JOBS = 300
+ALBUM_WAIT_S = 1.5        # quiet time after the last album part before processing
+ALBUM_CACHE_TTL_S = 3600  # albums remembered for "/note" replies
+MAX_ALBUM_ITEMS = 10      # Telegram's own album limit
+MAX_TOTAL_BYTES = 18 * 1024 * 1024  # keep one LLM request under Gemini's ~20 MB inline limit
+DEFAULT_ALBUM_MODEL = "flash"
+DEFAULT_FIGURES_MODE = "note"  # cut drawings out of photos for: off | note | all
+_ALBUM_COMMAND_RE = re.compile(r"^/(solve|note|or)(?:@(\w+))?(?:\s+(.*))?$", re.DOTALL | re.IGNORECASE)
 SUPPORTED_DOC_MIME_PREFIXES = ("image/", "audio/")
 SUPPORTED_DOC_MIME_EXACT = ("application/pdf",)
 DEPRECATED_ENV = ("PRIMARY_GEMINI_MODEL", "GEMINI_FALLBACK_MODELS", "GEMINI_TIME_BUDGET_S", "OPENROUTER_FALLBACK_MODELS")
@@ -125,6 +135,21 @@ def split_text(text: str, limit: int = TELEGRAM_MSG_LIMIT) -> list[str]:
     return chunks
 
 
+def format_limit(info: dict | None) -> str | None:
+    """One caption line about the OpenRouter key's weekly budget."""
+    if not info:
+        return None
+    limit, remaining, weekly = info.get("limit"), info.get("limit_remaining"), info.get("usage_weekly")
+    if isinstance(limit, (int, float)) and isinstance(remaining, (int, float)):
+        spent = ""
+        if isinstance(weekly, (int, float)):
+            spent = f", потрачено ${weekly:.2f}" if weekly >= 1 else f", потрачено ${weekly:.3f}"
+        return f"💳 Лимит OpenRouter: осталось ${max(remaining, 0):.2f} из ${limit:.2f} на неделю{spent}"
+    if isinstance(weekly, (int, float)):
+        return f"💳 OpenRouter за неделю: ${weekly:.2f} (лимит не задан)"
+    return None
+
+
 def _env_list(name: str, default: list[str]) -> list[str]:
     raw = os.getenv(name)
     if raw is None:
@@ -148,6 +173,8 @@ class Settings:
     fix_model: str
     fallback_models: list[str]
     owner_only_models: list[str]
+    album_model: str
+    figures_mode: str
     time_budget_s: float
     openrouter_max_tokens: int
     port: int
@@ -172,6 +199,8 @@ class Settings:
             fix_model=(os.getenv("FIX_MODEL") or DEFAULT_FIX_MODEL).strip().lower().lstrip("@"),
             fallback_models=_env_list("FALLBACK_MODELS", DEFAULT_FALLBACK_MODELS),
             owner_only_models=_env_list("OWNER_ONLY_MODELS", DEFAULT_OWNER_ONLY_MODELS),
+            album_model=(os.getenv("ALBUM_MODEL") or DEFAULT_ALBUM_MODEL).strip().lower().lstrip("@"),
+            figures_mode=(os.getenv("FIGURES") or DEFAULT_FIGURES_MODE).strip().lower(),
             time_budget_s=float(os.getenv("LLM_TIME_BUDGET_S", str(DEFAULT_TIME_BUDGET_S))),
             openrouter_max_tokens=int(os.getenv("OPENROUTER_MAX_TOKENS", str(DEFAULT_OPENROUTER_MAX_TOKENS))),
             port=int(os.getenv("PORT", "10000")),
@@ -239,9 +268,73 @@ class Job:
     """Everything needed to run a request again with another model."""
     mode: Mode
     text: str
-    media_ref: MediaRef | None
+    media_refs: list[MediaRef]
     force_openrouter: bool
     created: float = field(default_factory=time.monotonic)
+
+
+AlbumCallback = Callable[[list[Message]], Awaitable[None]]
+
+
+class AlbumCollector:
+    """Telegram delivers an album as separate messages sharing ``media_group_id``.
+
+    Parts are buffered per (chat, album) until no new part arrives for ALBUM_WAIT_S,
+    then handed to the callback as one list. Finished albums are remembered for an
+    hour so that a command sent as a reply to any of their photos gets the whole album.
+    """
+
+    def __init__(self, wait_s: float = ALBUM_WAIT_S) -> None:
+        self.wait_s = wait_s
+        self._parts: dict[tuple[int, str], list[Message]] = {}
+        self._timers: dict[tuple[int, str], asyncio.Task] = {}
+        self._recent: OrderedDict[tuple[int, str], tuple[float, list[MediaRef]]] = OrderedDict()
+        self._by_message: dict[tuple[int, int], tuple[int, str]] = {}
+
+    def add(self, message: Message, on_complete: AlbumCallback) -> None:
+        key = (message.chat.id, message.media_group_id or "")
+        self._parts.setdefault(key, []).append(message)
+        timer = self._timers.pop(key, None)
+        if timer is not None:
+            timer.cancel()
+        self._timers[key] = asyncio.create_task(self._flush_later(key, on_complete))
+
+    async def _flush_later(self, key: tuple[int, str], on_complete: AlbumCallback) -> None:
+        try:
+            await asyncio.sleep(self.wait_s)
+        except asyncio.CancelledError:
+            return
+        self._timers.pop(key, None)
+        parts = sorted(self._parts.pop(key, []), key=lambda m: m.message_id)
+        refs = [ref for ref in (extract_media(m) for m in parts) if ref is not None]
+        self._remember(key, parts, refs)
+        try:
+            await on_complete(parts)
+        except Exception:  # noqa: BLE001 — a failing album must not kill the collector
+            logger.exception("Album %s processing failed", key)
+
+    def _remember(self, key: tuple[int, str], parts: list[Message], refs: list[MediaRef]) -> None:
+        now = time.monotonic()
+        while self._recent:
+            old_key, (ts, _) = next(iter(self._recent.items()))
+            if now - ts < ALBUM_CACHE_TTL_S and len(self._recent) < 500:
+                break
+            self._recent.pop(old_key)
+            self._by_message = {k: v for k, v in self._by_message.items() if v != old_key}
+        if refs:
+            self._recent[key] = (now, refs)
+            for m in parts:
+                self._by_message[(m.chat.id, m.message_id)] = key
+
+    def lookup(self, message: Message | None) -> list[MediaRef] | None:
+        """All media of the album that ``message`` belongs to, if it was seen recently."""
+        if message is None or not message.media_group_id:
+            return None
+        key = self._by_message.get((message.chat.id, message.message_id)) or (message.chat.id, message.media_group_id)
+        entry = self._recent.get(key)
+        if entry is None or time.monotonic() - entry[0] > ALBUM_CACHE_TTL_S:
+            return None
+        return list(entry[1])
 
 
 class JobStore:
@@ -277,12 +370,23 @@ class JobStore:
 
 
 class TaskProcessor:
-    def __init__(self, llm: LLMService, access: AccessControl) -> None:
+    def __init__(
+        self, llm: LLMService, access: AccessControl, album_model: str = DEFAULT_ALBUM_MODEL,
+        figures_mode: str = DEFAULT_FIGURES_MODE,
+    ) -> None:
         self.llm = llm
         self.access = access
+        self.album_model = album_model
+        self.figures_mode = figures_mode if figures_mode in ("off", "note", "all") else DEFAULT_FIGURES_MODE
         self.semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
         self.rate_limiter = RateLimiter()
         self.jobs = JobStore()
+        self.albums = AlbumCollector()
+        self.bot_username: str | None = None
+        self.reads_all_group_messages = False  # privacy mode off → albums fully visible in groups
+
+    def _wants_figures(self, mode: Mode) -> bool:
+        return self.figures_mode == "all" or (self.figures_mode == "note" and mode is Mode.NOTE)
 
     def is_owner(self, user_id: int | None) -> bool:
         return not self.access.allowed_users or self.access.is_owner(user_id)
@@ -294,6 +398,8 @@ class TaskProcessor:
         text: str | None,
         mode: Mode | None = None,
         force_openrouter: bool = False,
+        media_override: list[MediaRef] | None = None,
+        notice: str | None = None,
     ) -> None:
         alias, text, unknown = self.llm.registry.split_flag(text)
         if unknown:
@@ -303,36 +409,88 @@ class TaskProcessor:
             )
             return
 
-        # Media: from the message itself, else from the replied-to message.
+        # Media: the album itself, else the message, else the replied-to message (whole album if known).
         reply = message.reply_to_message
-        media_ref = extract_media(message) or extract_media(reply)
-        if not text and reply is not None and not extract_media(message):
+        own = extract_media(message)
+        if media_override is not None:
+            media_refs = media_override
+        elif own is not None:
+            media_refs = [own]
+        else:
+            media_refs = self.albums.lookup(reply) or ([r] if (r := extract_media(reply)) else [])
+        if not text and reply is not None and own is None and media_override is None:
             text = (reply.text or reply.caption or "").strip()
+            text = self.llm.registry.split_flag(text)[1]
 
-        if not text and media_ref is None:
+        if not text and not media_refs:
             await message.reply(
                 "Пришлите задачу текстом, фото или голосовым. Например:\n"
                 "/solve найти предел lim (sin x)/x при x→0\n"
                 "/solve @deepseek найти предел …"
             )
             return
-        if media_ref is not None and media_ref.size and media_ref.size > MAX_FILE_BYTES:
+        media_refs = media_refs[:MAX_ALBUM_ITEMS]
+        if any(r.size and r.size > MAX_FILE_BYTES for r in media_refs):
             await message.reply("Файл больше 20 МБ — Telegram не даёт ботам скачивать такие файлы.")
             return
+        if sum(r.size or 0 for r in media_refs) > MAX_TOTAL_BYTES:
+            await message.reply("Вложения в сумме больше 18 МБ — отправьте их меньшими частями.")
+            return
 
+        kinds = {r.kind for r in media_refs}
         if mode is None:
-            mode = detect_mode(
-                text,
-                has_image=media_ref is not None and media_ref.kind in ("image", "pdf"),
-                has_audio=media_ref is not None and media_ref.kind == "audio",
-            )
+            if len(media_refs) > 1:  # several pages: notes unless the text asks to solve
+                mode = Mode.SOLVE if _SOLVE_HINT_RE.search(text) and not _NOTE_HINT_RE.search(text) else Mode.NOTE
+            else:
+                mode = detect_mode(text, has_image=bool(kinds & {"image", "pdf"}), has_audio="audio" in kinds)
+        if alias is None and len(media_refs) > 1:
+            album_spec = self.llm.registry.get(self.album_model)
+            if album_spec is not None and album_spec.usable:
+                alias = album_spec.alias
 
         user_id = message.from_user.id if message.from_user else message.chat.id
         if not await self._admit(message, user_id):
             return
-        job = Job(mode=mode, text=text, media_ref=media_ref, force_openrouter=force_openrouter)
+        if notice:
+            await message.reply(notice)
+        job = Job(mode=mode, text=text, media_refs=media_refs, force_openrouter=force_openrouter)
         async with self.semaphore:
             await self._run_job(message, bot, job, alias, user_id)
+
+    async def handle_album(self, parts: list[Message], bot: Bot) -> None:
+        """Process a complete album: one request with all of its photos/files."""
+        captioned = next((m for m in parts if m.caption), None)
+        anchor = captioned or parts[0]
+        caption = (captioned.caption if captioned else "") or ""
+        is_group = anchor.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+        refs = [r for r in (extract_media(m) for m in parts) if r is not None]
+        if not refs:
+            return
+
+        mode: Mode | None = None
+        force_openrouter = False
+        text = caption
+        match = _ALBUM_COMMAND_RE.match(caption.strip())
+        if match:
+            command, mention, rest = match.group(1).lower(), match.group(2), match.group(3) or ""
+            if mention and self.bot_username and mention.lower() != self.bot_username.lower():
+                return  # addressed to another bot
+            mode = {"solve": Mode.SOLVE, "note": Mode.NOTE}.get(command)
+            force_openrouter = command == "or"
+            text = rest
+        elif is_group or caption.startswith("/"):
+            return  # groups: no command → just remember the album for later replies
+
+        notice = None
+        if is_group and len(refs) == 1 and not self.reads_all_group_messages:
+            notice = (
+                "ℹ️ Из альбома я вижу только фото с подписью: в группе включён режим приватности. "
+                "Чтобы я видел все фото, отключите его: @BotFather → /setprivacy → Disable, "
+                "затем удалите бота из группы и добавьте снова."
+            )
+        logger.info("Album of %d item(s) in chat %s", len(refs), anchor.chat.id)
+        await self.handle(anchor, bot, text, mode=mode, force_openrouter=force_openrouter,
+                          media_override=refs, notice=notice)
 
     async def rerun(self, callback: CallbackQuery, bot: Bot, job: Job, alias: str) -> None:
         target = callback.message
@@ -359,9 +517,11 @@ class TaskProcessor:
 
     async def _run_job(self, reply_to: Message, bot: Bot, job: Job, alias: str | None, user_id: int) -> None:
         is_owner = self.is_owner(user_id)
-        kinds = {job.media_ref.kind} if job.media_ref else set()
+        kinds = {r.kind for r in job.media_refs}
         planned = self.llm.choose(job.mode, alias, kinds, is_owner).spec
         action = "🧠 Решаю задачу" if job.mode is Mode.SOLVE else "📝 Составляю конспект"
+        if len(job.media_refs) > 1:
+            action += f" по {len(job.media_refs)} файлам"
         status_text = f"{action} · {planned.title}…"
         status = await reply_to.reply(status_text)
         started = time.monotonic()
@@ -371,13 +531,26 @@ class TaskProcessor:
                 bot=bot, chat_id=reply_to.chat.id, message_thread_id=thread_id,
             ):
                 media: list[MediaPart] = []
-                if job.media_ref is not None:
-                    buffer = await bot.download(job.media_ref.file_id, destination=BytesIO())
-                    media.append(MediaPart(data=buffer.getvalue(), mime_type=job.media_ref.mime_type))
+                for ref in job.media_refs:
+                    buffer = await bot.download(ref.file_id, destination=BytesIO())
+                    media.append(MediaPart(data=buffer.getvalue(), mime_type=ref.mime_type))
                     buffer.close()
 
+                figs: list[Figure] = []
+                if self._wants_figures(job.mode) and "image" in kinds:
+                    await _safe_edit(status, f"{status_text}\n🖼 Ищу рисунки на фото…")
+                    images = [m for m in media if m.mime_type.startswith("image/")]
+                    boxes = await self.llm.detect_figures(images)
+                    if boxes:
+                        figs = await asyncio.to_thread(crop_figures, [m.data for m in images], boxes)
+                        logger.info("Cut %d figure(s) out of %d photo(s)", len(figs), len(images))
+                    await _safe_edit(status, status_text)
+
+                prompt = job.text
+                if figs:
+                    prompt = (job.text or DEFAULT_USER_PROMPT[job.mode]) + "\n" + figures_prompt(figs)
                 result = await self.llm.generate(
-                    job.mode, job.text, media, model=alias, is_owner=is_owner,
+                    job.mode, prompt, media, model=alias, is_owner=is_owner,
                     force_openrouter=job.force_openrouter,
                 )
                 await _safe_edit(status, f"{status_text}\n🛠 Собираю PDF…")
@@ -386,10 +559,18 @@ class TaskProcessor:
                     await _safe_edit(status, f"{status_text}\n🔧 Исправляю LaTeX…")
                     return await self.llm.fix_latex(body, log)
 
-                pdf_result = await build_pdf(result.text, fixer=fixer)
+                pdf_result = await build_pdf(result.text, fixer=fixer, figures=figs)
 
             elapsed = time.monotonic() - started
             keyboard = self._rerun_keyboard(self.jobs.put(job), exclude=result.alias)
+            extra = []
+            if figs and pdf_result.ok:
+                extra.append(f"🖼 Рисунков из фото: {len(figs)}")
+            limit_line = format_limit(await self.llm.openrouter_limit())
+            if limit_line:
+                extra.append(limit_line)
+            if extra:
+                result.note = "\n".join(([result.note] if result.note else []) + extra)
             if pdf_result.ok:
                 await self._send_pdf(reply_to, job.mode, result, pdf_result.pdf, elapsed, keyboard)
             else:
@@ -444,9 +625,10 @@ class TaskProcessor:
     async def _send_text_fallback(
         self, message: Message, result: LLMResult, latex: str, keyboard: InlineKeyboardMarkup | None,
     ) -> None:
-        await message.reply(
-            f"⚠️ Не удалось скомпилировать PDF ({result.model}). Отправляю решение текстом (LaTeX):"
-        )
+        header = f"⚠️ Не удалось скомпилировать PDF ({result.model}). Отправляю решение текстом (LaTeX):"
+        if result.note:
+            header += f"\n{result.note}"
+        await message.reply(header)
         chunks = split_text(latex)
         for i, chunk in enumerate(chunks):
             await message.reply(chunk, reply_markup=keyboard if i == len(chunks) - 1 else None)
@@ -464,6 +646,15 @@ async def _safe_edit(message: Message, text: str) -> None:
 # --------------------------------------------------------------------------- #
 
 router = Router(name="main")
+
+
+# Registered first: every part of an album goes to the collector, never to the
+# single-message handlers below (otherwise the captioned photo would run alone).
+@router.message(F.media_group_id)
+async def on_album_part(message: Message, bot: Bot, processor: TaskProcessor) -> None:
+    if extract_media(message) is None:
+        return  # videos etc. are not supported
+    processor.albums.add(message, lambda parts: processor.handle_album(parts, bot))
 
 
 @router.message(CommandStart())
@@ -484,19 +675,28 @@ async def cmd_id(message: Message) -> None:
 @router.message(Command("models"))
 async def cmd_models(message: Message, processor: TaskProcessor) -> None:
     llm = processor.llm
-    defaults = {Mode.SOLVE: "/solve", Mode.NOTE: "/note"}
     lines = ["<b>Модели</b> — выбор: <code>/solve @имя …</code>\n"]
-    for spec in llm.registry.all():
-        tags = [cmd for mode, cmd in defaults.items() if llm.defaults[mode] == spec.alias]
+    for spec in sorted(llm.registry.all(), key=lambda s: -(s.smartness or 0)):
+        tags = []
+        if llm.defaults[Mode.SOLVE] == spec.alias:
+            tags.append("решений (/solve)")
+        if llm.defaults[Mode.NOTE] == spec.alias:
+            tags.append("конспектов (/note), в том числе по фото и альбомам")
+        elif processor.album_model == spec.alias:
+            tags.append("альбомов")
         inputs = ", ".join({"image": "фото", "audio": "аудио", "pdf": "PDF"}[k] for k in sorted(spec.inputs))
-        line = f"• <code>@{spec.alias}</code> — {escape(spec.title)}"
-        if tags:
-            line += f" ⭐ по умолчанию для {', '.join(tags)}"
+        line = f"• <code>@{spec.alias}</code> — <b>{escape(spec.title)}</b>"
         if spec.alias in llm.owner_only:
             line += " 🔒 только владелец"
         if not spec.usable:
-            line += " ❌ недоступна"
-        line += f"\n   {escape(spec.price_label())}; вложения: {inputs or 'только текст'}"
+            line += " ❌ сейчас недоступна"
+        if spec.smartness:
+            line += f"\n   Ум: {'🧠' * spec.smartness}{'▫️' * (5 - spec.smartness)}"
+        if spec.purpose:
+            line += f"\n   {escape(spec.purpose)}"
+        line += f"\n   Понимает: текст{', ' + inputs if inputs else ''}"
+        if tags:
+            line += f"\n   ⭐ по умолчанию для {', '.join(tags)}"
         lines.append(line)
     await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
 
@@ -653,7 +853,8 @@ async def main() -> None:
         logger.warning("Access is OPEN to everyone: set ALLOWED_USER_IDS / ALLOWED_CHAT_IDS to restrict")
 
     bot = Bot(token=settings.telegram_token)
-    dp = Dispatcher(processor=TaskProcessor(llm, access), access=access)
+    processor = TaskProcessor(llm, access, album_model=settings.album_model, figures_mode=settings.figures_mode)
+    dp = Dispatcher(processor=processor, access=access)
     dp.message.outer_middleware(AccessMiddleware(access))
     dp.include_router(router)
 
@@ -662,6 +863,15 @@ async def main() -> None:
     ping_task = start_self_ping(settings)
     try:
         await llm.prepare()
+        me = await bot.get_me()
+        processor.bot_username = me.username
+        processor.reads_all_group_messages = bool(me.can_read_all_group_messages)
+        logger.info(
+            "Group privacy mode: %s (album model: %s)",
+            "OFF — albums fully visible in groups" if processor.reads_all_group_messages
+            else "ON — in groups only the captioned album photo is visible",
+            settings.album_model,
+        )
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:

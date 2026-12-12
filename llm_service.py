@@ -19,11 +19,13 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 
+import aiohttp
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from openai import APIStatusError, AsyncOpenAI, OpenAIError
 
+import figures
 from model_registry import ModelRegistry, ModelSpec, media_kind
 
 logger = logging.getLogger(__name__)
@@ -33,10 +35,10 @@ DEFAULT_OPENROUTER_MAX_TOKENS = 24000
 DEFAULT_TIME_BUDGET_S = 300
 
 DEFAULT_SOLVE_MODEL = "qwen"
-DEFAULT_NOTE_MODEL = "deepseek"
+DEFAULT_NOTE_MODEL = "flash"
 DEFAULT_FIX_MODEL = "deepseek"
 DEFAULT_FALLBACK_MODELS = ["flash", "deepseek", "qwen"]
-DEFAULT_OWNER_ONLY_MODELS = ["hydrogen"]
+DEFAULT_OWNER_ONLY_MODELS: list[str] = []
 
 # How long a failing (route, model) pair is skipped, by error kind.
 COOLDOWN_OVERLOADED_S = 180      # 5xx / timeout / network
@@ -46,6 +48,7 @@ COOLDOWN_NOT_FOUND_S = 6 * 3600  # 404 model does not exist
 
 REQUEST_TIMEOUT_S = 240
 MIN_ATTEMPT_S = 20
+DETECT_TIMEOUT_S = 60
 
 ROUTE_NATIVE = "Gemini API"
 ROUTE_OPENROUTER = "OpenRouter"
@@ -94,7 +97,9 @@ _LATEX_RULES = r"""
 - НЕ используй Markdown, НЕ оборачивай ответ в ```latex ... ``` и не добавляй пояснений вне LaTeX.
 - Доступны только пакеты: amsmath, amssymb, mathtools, amsthm, geometry, graphicx, indentfirst.
 - Готовые окружения: theorem, lemma, corollary, definition, example, remark, proof.
-- Нельзя: \input, \include, картинки, TikZ, \tableofcontents, \bibliography, пакеты не из списка.
+- Нельзя: \input, \include, \includegraphics, TikZ, \tableofcontents, \bibliography, пакеты не из списка.
+- Рисунки вставляй ТОЛЬКО командой \botfigure{имя}{подпись} и только если в запросе есть список
+  доступных рисунков. Уже стоящие в тексте \botfigure{...}{...} сохраняй как есть.
 - Текст на русском. Формулы: $...$ внутри строки, \[ ... \] или align*/gather* для выключных.
 - Экранируй спецсимволы в тексте: \%, \&, \_, \#, \$.
 - Не используй Unicode-символы математики (≤, ∞, α и т.п.) — только команды LaTeX (\leq, \infty, \alpha).
@@ -110,7 +115,9 @@ SYSTEM_PROMPTS: dict[Mode, str] = {
         "Структура: \\section*{Условие} (переформулируй задачу), \\section*{Решение} "
         "(пронумерованные шаги с обоснованием), \\section*{Ответ} (итог в рамке "
         "\\boxed{...} внутри формулы).\n"
-        "Если на изображении несколько задач — реши все, каждую в своём разделе."
+        "Если на изображении несколько задач — реши все, каждую в своём разделе. "
+        "Если приложено несколько фото, это могут быть разные задачи или продолжение одной; "
+        "порядок фото может быть нарушен — определи по содержанию, что к чему относится."
         + _LATEX_RULES
     ),
     Mode.NOTE: (
@@ -120,7 +127,16 @@ SYSTEM_PROMPTS: dict[Mode, str] = {
         "(theorem) с краткими доказательствами или идеями доказательств, формулы, "
         "разобранные примеры (example), типичные ошибки (remark). Если на входе "
         "аудио — сначала пойми его содержание, затем составь конспект (без дословной "
-        "расшифровки). Если это просто вопрос — дай чёткий структурированный ответ."
+        "расшифровки). Если это просто вопрос — дай чёткий структурированный ответ.\n"
+        "НЕСКОЛЬКО ФОТО: страницы конспекта или доски могут быть сфотографированы и отправлены "
+        "в ПРОИЗВОЛЬНОМ порядке. Сначала мысленно восстанови правильную последовательность: по "
+        "номерам страниц, параграфов и задач, нумерации формул (например, (3.4) идёт после (3.3)), "
+        "заголовкам, датам, продолжению незаконченных выкладок с одной страницы на другой и "
+        "логике изложения (определения → теоремы → доказательства → примеры). Затем составь ОДИН "
+        "связный конспект в восстановленном порядке, без повторов и без упоминания номеров фото. "
+        "Если порядок однозначно восстановить нельзя, упорядочь материал по смыслу. Рукописный "
+        "текст расшифровывай внимательно, зачёркнутое игнорируй, неразборчивое помечай "
+        "\\textit{[неразборчиво]}; явные описки в формулах исправляй."
         + _LATEX_RULES
     ),
     Mode.FIX: (
@@ -193,6 +209,7 @@ class LLMService:
                 api_key=gemini_api_key,
                 http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_S * 1000),
             )
+        self._openrouter_key = openrouter_api_key
         self._openrouter: AsyncOpenAI | None = None
         if openrouter_api_key:
             self._openrouter = AsyncOpenAI(
@@ -296,6 +313,11 @@ class LLMService:
     ) -> LLMResult:
         media = media or []
         prompt = (prompt or "").strip() or DEFAULT_USER_PROMPT[mode]
+        if len(media) > 1:
+            prompt = (
+                f"Приложено файлов: {len(media)}. Их порядок может не совпадать с логическим — "
+                f"восстанови его по содержанию.\n\n{prompt}"
+            )
         kinds = {media_kind(m.mime_type) for m in media}
         choice = self.choose(mode, model, kinds, is_owner)
         candidates = self._candidates(choice.spec, kinds, is_owner)
@@ -335,6 +357,92 @@ class LLMService:
                 result.note = note
                 return result
         raise LLMError("Все модели сейчас недоступны. Попробуйте через пару минут.")
+
+    async def openrouter_limit(self) -> dict | None:
+        """Spending info of the OpenRouter key: limit, limit_remaining, usage_weekly... None on failure."""
+        if not self._openrouter_key:
+            return None
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    f"{OPENROUTER_BASE_URL}/key", headers={"Authorization": f"Bearer {self._openrouter_key}"},
+                ) as resp:
+                    if resp.status != 200:
+                        logger.warning("OpenRouter /key returned HTTP %s", resp.status)
+                        return None
+                    data = (await resp.json()).get("data")
+                    return data if isinstance(data, dict) else None
+        except Exception as exc:  # noqa: BLE001 — the report is optional
+            logger.warning("Could not read OpenRouter limit: %s", exc)
+            return None
+
+    async def detect_figures(self, media: list[MediaPart], detector: str = "flash") -> list[dict]:
+        """Ask a Gemini model where drawings are on the photos. Never raises: [] on any failure."""
+        images = [m for m in media if m.mime_type.startswith("image/")]
+        if not images:
+            return []
+        spec = self.registry.get(detector)
+        if spec is None or not spec.gemini_id:
+            spec = next((s for s in self.registry.all() if s.gemini_id and s.usable), None)
+        if spec is None:
+            return []
+        for route in self._routes(spec, force_openrouter=False):
+            key = (route, spec.model_id)
+            if self._cooldown.get(key, 0.0) > time.monotonic():
+                continue
+            try:
+                if route == ROUTE_NATIVE:
+                    text = await self._gemini_detect(images, spec)
+                else:
+                    text = await self._openrouter_detect(images, spec)
+                boxes = figures.parse_boxes(text)
+                logger.info("Figure detection via %s/%s: %d box(es)", route, spec.alias, len(boxes))
+                return boxes
+            except Exception as exc:  # noqa: BLE001
+                cooldown = _cooldown_for(exc)
+                if cooldown:
+                    self._cooldown[key] = time.monotonic() + cooldown
+                logger.warning("Figure detection via %s failed (%s): %s", route, _describe_error(exc), str(exc)[:200])
+        return []
+
+    async def _gemini_detect(self, images: list[MediaPart], spec: ModelSpec) -> str:
+        assert self._gemini is not None and spec.gemini_id
+        contents: list[types.Part] = []
+        for i, m in enumerate(images, 1):
+            contents.append(types.Part.from_text(text=f"Изображение {i}:"))
+            contents.append(types.Part.from_bytes(data=m.data, mime_type=m.mime_type))
+        contents.append(types.Part.from_text(text=figures.DETECT_PROMPT))
+        config = types.GenerateContentConfig(
+            temperature=0.0,
+            response_mime_type="application/json",
+            thinking_config=self._thinking_config(Mode.NOTE, spec.gemini_id),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        )
+        response = await asyncio.wait_for(
+            self._gemini.aio.models.generate_content(model=spec.gemini_id, contents=contents, config=config),
+            timeout=DETECT_TIMEOUT_S,
+        )
+        return response.text or ""
+
+    async def _openrouter_detect(self, images: list[MediaPart], spec: ModelSpec) -> str:
+        assert self._openrouter is not None
+        content: list[dict] = []
+        for i, m in enumerate(images, 1):
+            content.append({"type": "text", "text": f"Изображение {i}:"})
+            content.append({"type": "image_url", "image_url": {
+                "url": f"data:{m.mime_type};base64,{base64.b64encode(m.data).decode()}"}})
+        content.append({"type": "text", "text": figures.DETECT_PROMPT})
+        response = await asyncio.wait_for(
+            self._openrouter.chat.completions.create(
+                model=spec.model_id, messages=[{"role": "user", "content": content}],
+                temperature=0.0, max_tokens=4000, extra_body={"reasoning": {"effort": "low"}},
+            ),
+            timeout=DETECT_TIMEOUT_S,
+        )
+        if not response.choices:
+            return ""
+        return response.choices[0].message.content or ""
 
     async def fix_latex(self, latex_body: str, error_log: str) -> str:
         prompt = (

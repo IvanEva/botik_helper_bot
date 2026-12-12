@@ -125,6 +125,8 @@ class AccessMiddleware(BaseMiddleware):
             if user_id is not None and await access.is_user_allowed(data["bot"], user_id):
                 return await handler(event, data)
             logger.info("Denied private access for user %s", user_id)
+            if event.media_group_id and not event.caption:
+                return None  # answer an album once (its captioned part), not per photo
             await event.answer(
                 "⛔ Это приватный бот: он доступен только участникам определённой группы.\n"
                 f"Ваш ID: {user_id} — передайте его владельцу, если нужен доступ."

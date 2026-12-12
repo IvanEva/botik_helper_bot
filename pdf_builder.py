@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from figures import Figure, place_figures
+
 logger = logging.getLogger(__name__)
 
 PDFLATEX_TIMEOUT_S = 60
@@ -59,6 +61,13 @@ LATEX_TEMPLATE = r"""\documentclass[12pt,a4paper]{article}
 
 \setlength{\parskip}{0.4em}
 \allowdisplaybreaks
+
+% Figures cut out of the user's photos (files figN.jpg next to main.tex).
+\newcommand{\botfigure}[2]{\par\begin{center}%
+  \IfFileExists{#1.jpg}%
+    {\includegraphics[width=0.8\linewidth,height=0.38\textheight,keepaspectratio]{#1.jpg}}%
+    {\fbox{Рисунок недоступен}}%
+  \par\nopagebreak\smallskip{\small #2}\end{center}\par}
 
 \begin{document}
 %%BODY%%
@@ -211,10 +220,12 @@ def _log_tail(log_path: Path, fallback: str, document: str) -> str:
     return "\n".join(lines[-LOG_TAIL_LINES:])
 
 
-def _compile_sync(document: str) -> bytes:
+def _compile_sync(document: str, files: dict[str, bytes] | None = None) -> bytes:
     with tempfile.TemporaryDirectory(prefix="mathbot_") as tmp:
         workdir = Path(tmp)
         (workdir / "main.tex").write_text(document, encoding="utf-8")
+        for name, data in (files or {}).items():
+            (workdir / Path(name).name).write_bytes(data)  # .name: never escape the temp dir
         try:
             subprocess.run(
                 [
@@ -246,21 +257,28 @@ def _compile_sync(document: str) -> bytes:
         return pdf_path.read_bytes()
 
 
-async def compile_latex(body: str) -> bytes:
+async def compile_latex(body: str, files: dict[str, bytes] | None = None) -> bytes:
     """Compile a document body to PDF bytes (runs pdflatex in a worker thread)."""
-    return await asyncio.to_thread(_compile_sync, render_document(body))
+    return await asyncio.to_thread(_compile_sync, render_document(body), files)
 
 
-async def build_pdf(raw_answer: str, fixer: Fixer | None = None, max_fix_attempts: int = MAX_FIX_ATTEMPTS) -> PdfResult:
+async def build_pdf(
+    raw_answer: str,
+    fixer: Fixer | None = None,
+    max_fix_attempts: int = MAX_FIX_ATTEMPTS,
+    figures: list[Figure] | None = None,
+) -> PdfResult:
     """Clean, compile and, on failure, ask the LLM to repair LaTeX (self-healing)."""
-    body = clean_latex(raw_answer)
+    figures = figures or []
+    files = {f"{f.name}.jpg": f.data for f in figures}
+    body = place_figures(clean_latex(raw_answer), figures) if figures else clean_latex(raw_answer)
     if not body:
         return PdfResult(pdf=None, latex=raw_answer, error="empty LaTeX body")
 
     attempt = 0
     while True:
         try:
-            pdf = await compile_latex(body)
+            pdf = await compile_latex(body, files)
             if attempt:
                 logger.info("PDF compiled after %d self-healing attempt(s)", attempt)
             return PdfResult(pdf=pdf, latex=body, fix_attempts=attempt)
@@ -274,6 +292,8 @@ async def build_pdf(raw_answer: str, fixer: Fixer | None = None, max_fix_attempt
             attempt += 1
             try:
                 fixed = clean_latex(await fixer(body, exc.log_tail))
+                if fixed and figures:
+                    fixed = place_figures(fixed, figures)
             except Exception as fix_exc:  # noqa: BLE001
                 logger.error("LaTeX fixer failed: %s", fix_exc)
                 return PdfResult(pdf=None, latex=body, error=exc.log_tail, fix_attempts=attempt)
@@ -298,9 +318,23 @@ _SELFTEST_BODY = r"""
 
 
 def _selftest() -> int:
+    """Compile a sample with Cyrillic, maths and an inserted figure (used by the Docker build)."""
+    import io
+
+    from PIL import Image, ImageDraw
+
     logging.basicConfig(level=logging.INFO)
-    pdf = _compile_sync(render_document(clean_latex(_SELFTEST_BODY)))
-    print(f"pdflatex self-test OK, {len(pdf)} bytes")
+    img = Image.new("RGB", (400, 300), "white")
+    draw = ImageDraw.Draw(img)
+    draw.line((20, 280, 380, 280), fill="black", width=3)
+    draw.line((40, 20, 40, 290), fill="black", width=3)
+    draw.line([(40 + x, 280 - (x * x) // 130) for x in range(0, 330, 5)], fill="blue", width=3)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    figure = Figure(name="fig1", image_index=1, label="test", data=buf.getvalue())
+    body = place_figures(clean_latex(_SELFTEST_BODY + "\n\\botfigure{fig1}{График $y=x^2$}\n"), [figure])
+    pdf = _compile_sync(render_document(body), {"fig1.jpg": figure.data})
+    print(f"pdflatex self-test OK (with figure), {len(pdf)} bytes")
     return 0
 
 
