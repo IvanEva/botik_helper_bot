@@ -29,7 +29,7 @@ from google.genai import types
 from openai import APIStatusError, AsyncOpenAI, OpenAIError
 
 import figures
-from model_registry import ModelRegistry, ModelSpec, media_kind
+from model_registry import KIND_NAMES, ModelRegistry, ModelSpec, media_kind
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +181,6 @@ DEFAULT_USER_PROMPT: dict[Mode, str] = {
     Mode.FIX: "",
 }
 
-_KIND_NAMES = {"image": "фото", "audio": "аудио", "pdf": "PDF"}
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
@@ -299,7 +298,7 @@ class LLMService:
         elif not spec.usable:
             reason = f"⚠️ @{spec.alias} сейчас недоступна"
         elif not spec.accepts(kinds):
-            what = ", ".join(_KIND_NAMES[k] for k in sorted(kinds - spec.inputs))
+            what = ", ".join(KIND_NAMES[k] for k in sorted(kinds - spec.effective_inputs))
             reason = f"📎 @{spec.alias} не понимает {what}"
         if reason is None:
             return ModelChoice(spec=spec)
@@ -346,7 +345,7 @@ class LLMService:
                 f"Приложено файлов: {len(media)}. Их порядок может не совпадать с логическим — "
                 f"восстанови его по содержанию.\n\n{prompt}"
             )
-        kinds = {media_kind(m.mime_type) for m in media}
+        kinds = {media_kind(m.mime_type, m.data) for m in media}
         choice = self.choose(mode, model, kinds, is_owner)
         candidates = self._candidates(choice.spec, kinds, is_owner)
         if not candidates:
@@ -574,6 +573,12 @@ class LLMService:
                     user_content.append({"type": "file", "file": {
                         "filename": "document.pdf", "file_data": f"data:{m.mime_type};base64,{b64}"}})
 
+        extra_body: dict = {"reasoning": {"effort": "high" if mode is Mode.SOLVE else "low"}}
+        kinds = {media_kind(m.mime_type, m.data) for m in media}
+        if spec.needs_pdf_parser(kinds):
+            # The model can't read PDFs itself: OpenRouter extracts the text for it.
+            extra_body["plugins"] = [{"id": "file-parser", "pdf": {"engine": spec.pdf_parser}}]
+
         response = await asyncio.wait_for(
             self._openrouter.chat.completions.create(
                 model=spec.model_id,
@@ -583,7 +588,7 @@ class LLMService:
                 ],
                 temperature=0.2,
                 max_tokens=self.openrouter_max_tokens,
-                extra_body={"reasoning": {"effort": "high" if mode is Mode.SOLVE else "low"}},
+                extra_body=extra_body,
             ),
             timeout=timeout,
         )

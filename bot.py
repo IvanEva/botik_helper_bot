@@ -58,7 +58,7 @@ from llm_service import (
     Mode,
     track_spend,
 )
-from model_registry import DEFAULT_MODELS, ModelRegistry
+from model_registry import DEFAULT_MODELS, DEFAULT_PDF_PARSER, ModelRegistry, media_kind
 from pdf_builder import build_pdf
 
 logger = logging.getLogger("bot")
@@ -203,6 +203,7 @@ class Settings:
     owner_only_models: list[str]
     album_model: str
     figures_mode: str
+    pdf_parser: str
     time_budget_s: float
     openrouter_max_tokens: int
     port: int
@@ -229,6 +230,7 @@ class Settings:
             owner_only_models=_env_list("OWNER_ONLY_MODELS", DEFAULT_OWNER_ONLY_MODELS),
             album_model=(os.getenv("ALBUM_MODEL") or DEFAULT_ALBUM_MODEL).strip().lower().lstrip("@"),
             figures_mode=(os.getenv("FIGURES") or DEFAULT_FIGURES_MODE).strip().lower(),
+            pdf_parser=(os.getenv("PDF_PARSER") or DEFAULT_PDF_PARSER).strip().lower(),
             time_budget_s=float(os.getenv("LLM_TIME_BUDGET_S", str(DEFAULT_TIME_BUDGET_S))),
             openrouter_max_tokens=int(os.getenv("OPENROUTER_MAX_TOKENS", str(DEFAULT_OPENROUTER_MAX_TOKENS))),
             port=int(os.getenv("PORT", "10000")),
@@ -298,6 +300,7 @@ class Job:
     text: str
     media_refs: list[MediaRef]
     force_openrouter: bool
+    kinds: set[str] = field(default_factory=set)  # precise kinds (text PDF vs scan) once downloaded
     created: float = field(default_factory=time.monotonic)
 
 
@@ -572,6 +575,7 @@ class TaskProcessor:
                     buffer = await bot.download(ref.file_id, destination=BytesIO())
                     media.append(MediaPart(data=buffer.getvalue(), mime_type=ref.mime_type))
                     buffer.close()
+                job.kinds = {media_kind(m.mime_type, m.data) for m in media}
 
                 figs: list[Figure] = []
                 if self._wants_figures(job.mode) and "image" in kinds:
@@ -599,7 +603,8 @@ class TaskProcessor:
                 pdf_result = await build_pdf(result.text, fixer=fixer, figures=figs)
 
             elapsed = time.monotonic() - started
-            keyboard = self._rerun_keyboard(self.jobs.put(job), exclude=result.alias)
+            keyboard = self._rerun_keyboard(self.jobs.put(job), exclude=result.alias, kinds=job.kinds,
+                                            is_owner=is_owner)
             extra = []
             if figs and pdf_result.ok:
                 extra.append(f"🖼 Рисунков из фото: {len(figs)}")
@@ -624,11 +629,16 @@ class TaskProcessor:
             except TelegramBadRequest:
                 pass
 
-    def _rerun_keyboard(self, job_id: str, exclude: str) -> InlineKeyboardMarkup | None:
+    def _rerun_keyboard(
+        self, job_id: str, exclude: str, kinds: set[str] | None = None, is_owner: bool = True,
+    ) -> InlineKeyboardMarkup | None:
+        """Buttons only for models that can really take this request (no silent substitution)."""
+        kinds = kinds or set()
         buttons = [
             InlineKeyboardButton(text=f"🔁 {spec.alias}", callback_data=f"rs:{job_id}:{spec.alias}")
             for spec in self.llm.registry.all()
-            if spec.alias != exclude and spec.usable
+            if spec.alias != exclude and spec.usable and spec.accepts(kinds)
+            and (is_owner or spec.alias not in self.llm.owner_only)
         ]
         if not buttons:
             return None
@@ -720,7 +730,16 @@ async def cmd_models(message: Message, processor: TaskProcessor) -> None:
             tags.append("конспектов (/note), в том числе по фото и альбомам")
         elif processor.album_model == spec.alias:
             tags.append("альбомов")
-        inputs = ", ".join({"image": "фото", "audio": "аудио", "pdf": "PDF"}[k] for k in sorted(spec.inputs))
+        names = []
+        if "image" in spec.effective_inputs:
+            names.append("фото")
+        if "audio" in spec.effective_inputs:
+            names.append("аудио")
+        if "pdf_scan" in spec.effective_inputs:
+            names.append("PDF (и сканы)")
+        elif "pdf" in spec.effective_inputs:
+            names.append("PDF (с текстом, не сканы)")
+        inputs = ", ".join(names)
         line = f"• <code>@{spec.alias}</code> — <b>{escape(spec.title)}</b>"
         if spec.alias in llm.owner_only:
             line += " 🔒 только владелец"
@@ -869,7 +888,7 @@ async def main() -> None:
     llm = LLMService(
         gemini_api_key=settings.gemini_api_key,
         openrouter_api_key=settings.openrouter_api_key,
-        registry=ModelRegistry(settings.models),
+        registry=ModelRegistry(settings.models, pdf_parser=settings.pdf_parser),
         defaults={Mode.SOLVE: settings.solve_model, Mode.NOTE: settings.note_model, Mode.FIX: settings.fix_model},
         fallback_models=settings.fallback_models,
         owner_only_models=settings.owner_only_models,

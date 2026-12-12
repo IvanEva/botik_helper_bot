@@ -34,6 +34,15 @@ MODEL_PROFILES: dict[str, tuple[str, int]] = {
 # Last-resort free router, used internally when every configured model failed.
 FREE_FALLBACK_ID = "openrouter/free"
 
+# OpenRouter can turn PDFs into text for models that cannot read files themselves
+# ("file-parser" plugin). "pdf-text" is free but needs a text layer; "mistral-ocr"
+# also reads scans (paid per page). "off" disables it.
+PDF_PARSER_ENGINES = ("pdf-text", "mistral-ocr", "off")
+DEFAULT_PDF_PARSER = "pdf-text"
+
+# Media kinds: "image", "audio", "pdf" (has a text layer), "pdf_scan" (image-only PDF).
+KIND_NAMES = {"image": "фото", "audio": "аудио", "pdf": "PDF", "pdf_scan": "сканы PDF"}
+
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
 _FLAG_RE = re.compile(r"^\s*@([A-Za-z0-9_.-]+)\b\s*", re.DOTALL)
 
@@ -43,11 +52,12 @@ class ModelSpec:
     alias: str
     model_id: str
     title: str
-    inputs: set[str] = field(default_factory=set)  # subset of {"image", "audio", "pdf"}
+    inputs: set[str] = field(default_factory=set)  # native inputs: image / audio / pdf / pdf_scan
     price_in: float | None = None   # USD per 1M input tokens (OpenRouter)
     price_out: float | None = None  # USD per 1M output tokens (OpenRouter)
     on_openrouter: bool = True      # present in the OpenRouter catalog
     native: bool = False            # callable directly through the Gemini API
+    pdf_parser: str = "off"         # OpenRouter PDF engine used when the model can't read PDFs natively
 
     @property
     def gemini_id(self) -> str | None:
@@ -55,8 +65,22 @@ class ModelSpec:
             return self.model_id.removeprefix("google/")
         return None
 
+    @property
+    def parsed_pdf_kinds(self) -> set[str]:
+        """PDF kinds this model gets through OpenRouter's parser (not natively)."""
+        if not self.on_openrouter or self.pdf_parser == "off" or "pdf" in self.inputs:
+            return set()
+        return {"pdf", "pdf_scan"} if self.pdf_parser == "mistral-ocr" else {"pdf"}
+
+    @property
+    def effective_inputs(self) -> set[str]:
+        return self.inputs | self.parsed_pdf_kinds
+
     def accepts(self, kinds: set[str]) -> bool:
-        return kinds <= self.inputs
+        return kinds <= self.effective_inputs
+
+    def needs_pdf_parser(self, kinds: set[str]) -> bool:
+        return bool(kinds & self.parsed_pdf_kinds)
 
     @property
     def usable(self) -> bool:
@@ -75,11 +99,15 @@ class ModelSpec:
 
 def _guess_inputs(model_id: str) -> set[str]:
     """Best guess until the catalog answers: Gemini is fully multimodal, others take images."""
-    return {"image", "audio", "pdf"} if model_id.startswith("google/gemini") else {"image"}
+    return {"image", "audio", "pdf", "pdf_scan"} if model_id.startswith("google/gemini") else {"image"}
 
 
 class ModelRegistry:
-    def __init__(self, spec: str | None = None) -> None:
+    def __init__(self, spec: str | None = None, pdf_parser: str = DEFAULT_PDF_PARSER) -> None:
+        if pdf_parser not in PDF_PARSER_ENGINES:
+            logger.warning("Unknown PDF_PARSER %r, using %r", pdf_parser, DEFAULT_PDF_PARSER)
+            pdf_parser = DEFAULT_PDF_PARSER
+        self.pdf_parser = pdf_parser
         self._models: dict[str, ModelSpec] = {}
         for chunk in (spec or DEFAULT_MODELS).split(","):
             chunk = chunk.strip()
@@ -92,11 +120,13 @@ class ModelRegistry:
                 continue
             self._models[alias] = ModelSpec(
                 alias=alias, model_id=model_id, title=model_id.split("/")[-1], inputs=_guess_inputs(model_id),
+                pdf_parser=pdf_parser,
             )
         if not self._models:
             raise RuntimeError("MODELS contains no valid entries")
         self.free_fallback = ModelSpec(
             alias="free", model_id=FREE_FALLBACK_ID, title="OpenRouter Free", inputs={"image"},
+            pdf_parser=pdf_parser,
         )
 
     # ------------------------------------------------------------ lookups
@@ -141,7 +171,8 @@ class ModelRegistry:
             arch = getattr(entry, "architecture", None)
             if isinstance(arch, dict):
                 mods = set(arch.get("input_modalities") or [])
-                spec.inputs = {k for k in ("image", "audio") if k in mods} | ({"pdf"} if "file" in mods else set())
+                native_pdf = {"pdf", "pdf_scan"} if "file" in mods else set()
+                spec.inputs = {k for k in ("image", "audio") if k in mods} | native_pdf
             pricing = getattr(entry, "pricing", None)
             if isinstance(pricing, dict):
                 try:
@@ -159,14 +190,26 @@ class ModelRegistry:
     def describe(self) -> str:
         return ", ".join(
             f"{s.alias}={s.model_id}[{'native+' if s.native else ''}{'OR' if s.on_openrouter else '-'}"
-            f" {'/'.join(sorted(s.inputs)) or 'text'}]"
+            f" {'/'.join(sorted(s.inputs)) or 'text'}{'+pdf:' + s.pdf_parser if s.parsed_pdf_kinds else ''}]"
             for s in self._models.values()
         )
 
 
-def media_kind(mime_type: str) -> str:
+def media_kind(mime_type: str, data: bytes | None = None) -> str:
+    """Kind of an attachment; with ``data`` a PDF without fonts is classed as a scan."""
     if mime_type.startswith("image/"):
         return "image"
     if mime_type.startswith("audio/"):
         return "audio"
+    if data is not None and not pdf_has_text(data):
+        return "pdf_scan"
     return "pdf"
+
+
+def pdf_has_text(data: bytes) -> bool:
+    """Cheap heuristic: PDFs with a text layer reference fonts; pure scans usually don't.
+
+    PDFs that hide their font dictionaries in compressed object streams look like
+    scans here — that only means they go to a model that reads PDFs natively.
+    """
+    return b"/Font" in data
